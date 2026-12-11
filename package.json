@@ -24,6 +24,7 @@
     "dotenv": "^17.4.2",
     "express-mysql-session": "^3.0.3",
     "pg": "^8.23.1",
-    "connect-pg-simple": "10.0.0"
+    "connect-pg-simple": "10.0.0",
+    "postgres": "^4.3.0"
   }
 }
