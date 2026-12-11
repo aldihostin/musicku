@@ -564,7 +564,7 @@ function buildErrorResponse(res, tag, err) {
 // ============================================================
 const RIN_API_BASE = "https://apiii-xrina.my.id";
 
-async function fetchJsonSafe(url, options = {}) {
+/*async function fetchJsonSafe(url, options = {}) {
   const res = await fetch(url, {
     method: "GET",
     signal: AbortSignal.timeout(45000),
@@ -573,6 +573,24 @@ async function fetchJsonSafe(url, options = {}) {
   });
   if (!res.ok) {
     throw new Error(`Request gagal: ${res.status} ${res.statusText}`);
+  }
+  return res.json();
+}*/
+async function fetchJsonSafe(url, options = {}) {
+  const res = await fetch(url, {
+    method: "GET",
+    signal: AbortSignal.timeout(45000),
+    headers: {
+      "Accept": "application/json, text/plain, */*",
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      ...(options.headers || {})
+    },
+    ...options
+  });
+  if (!res.ok) {
+    const bodyText = await res.text().catch(() => "");
+    throw new Error(`Request gagal: ${res.status} ${res.statusText} ${bodyText.slice(0, 150)}`);
   }
   return res.json();
 }
