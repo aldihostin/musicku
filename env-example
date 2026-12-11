@@ -1,0 +1,24 @@
+# Konfigurasi Lingkungan Aplikasi
+NODE_ENV=development
+PORT=3000
+
+# Konfigurasi Database Supabase (PostgreSQL)
+# Ambil connection string dari Dashboard Supabase -> Project Settings -> Database
+DATABASE_URL=postgresql://postgres:[PASSWORD]@db.[PROJECT_REF].supabase.co:5432/postgres
+
+# Alternatif jika tidak memakai DATABASE_URL (dipakai di database.js)
+SUPABASE_DB_HOST=db.[PROJECT_REF].supabase.co
+SUPABASE_DB_PORT=5432
+SUPABASE_DB_NAME=postgres
+SUPABASE_DB_USER=postgres
+SUPABASE_DB_PASSWORD=[PASSWORD]
+
+# Konfigurasi Session Express
+SESSIONS_SECRET=ganti-dengan-secret-key-yang-panjang-dan-acak
+SESSIONS_COOKIENAME=connect.sid
+```[cite: 2, 3, 4]
+
+### Catatan Singkat
+* **Jangan unggah `.env` ke Git:** pastikan `.env` sudah masuk ke dalam `.gitignore` agar kredensial database dan rahasia sesi tetap aman.
+* **Connection String Supabase:** jika menggunakan *Transaction Pooler* (port `6543`) atau *Session Pooler* (port `5432`) dari Supabase, salin langsung string URI-nya ke `DATABASE_URL` dan ganti `[PASSWORD]` dengan password database proyek kamu.
+* **Kunci sesi:** ganti nilai `SESSIONS_SECRET` dengan string acak yang kuat sebelum menjalankan aplikasi di *production*.
