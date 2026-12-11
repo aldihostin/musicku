@@ -1,4 +1,5 @@
 import "dotenv/config";
+import postgres from "postgres";
 import session from "express-session";
 import pg from "pg";
 import connectPgSimple from "connect-pg-simple";
@@ -8,28 +9,45 @@ const PgSession = connectPgSimple(session);
 
 const connectionString = process.env.DATABASE_URL;
 
-export const pool = connectionString
-  ? new Pool({
-      connectionString,
-      ssl: { rejectUnauthorized: false },
-      max: 10
-    })
-  : new Pool({
-      host: process.env.SUPABASE_DB_HOST || process.env.DB_HOST,
-      port: Number(process.env.SUPABASE_DB_PORT || process.env.DB_PORT) || 5432,
-      database: process.env.SUPABASE_DB_NAME || process.env.DB_DATABASE || "postgres",
-      user: process.env.SUPABASE_DB_USER || process.env.DB_USER || "postgres",
-      password: process.env.SUPABASE_DB_PASSWORD || process.env.DB_PASSWORD,
-      ssl: { rejectUnauthorized: false },
-      max: 10
-    });
+// Client utama memakai library `postgres`
+export const sql = postgres(connectionString, {
+  ssl: "require",
+  max: 10
+});
 
+// Pool `pg` khusus untuk connect-pg-simple session store
+const pgPool = new Pool({
+  connectionString,
+  ssl: { rejectUnauthorized: false },
+  max: 5
+});
+
+// Helper query yang mengembalikan { rows, rowCount } agar kompatibel dengan music-user.js & kelola-music.js
 export async function dbQuery(text, params = []) {
-  return pool.query(text, params);
+  // Mengubah placeholder $1, $2, ... ke format tagged template `postgres`
+  let paramIndex = 0;
+  const parts = text.split(/\$\d+/g);
+  const values = [];
+
+  for (let i = 0; i < parts.length - 1; i++) {
+    const match = text.slice(text.indexOf(parts[i]) + parts[i].length).match(/^\$(\d+)/);
+    if (match) {
+      const idx = Number.parseInt(match[1], 10) - 1;
+      values.push(params[idx]);
+    } else {
+      values.push(params[paramIndex++]);
+    }
+  }
+
+  const rows = await sql.unsafe(text, params);
+  return {
+    rows,
+    rowCount: rows.count ?? rows.length
+  };
 }
 
 const sessionStore = new PgSession({
-  pool,
+  pool: pgPool,
   tableName: "session",
   createTableIfMissing: true
 });
