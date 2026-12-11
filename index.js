@@ -1,7 +1,5 @@
 import "dotenv/config";
 import express from "express";
-import session from "express-session";
-import MySQLStoreFactory from "express-mysql-session";
 import chalk from "chalk";
 import fs from "fs/promises";
 import cors from "cors";
@@ -9,7 +7,7 @@ import path from "path";
 import fileUpload from "express-fileupload";
 import { fileURLToPath } from "url";
 import rateLimit from "express-rate-limit";
-import { pool } from "./src/db.js";
+import { sessionConfig } from "./src/db.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,7 +15,7 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = process.env.PORT || 4000;
 
-// --- PREVENT PROCESS CRASH (Agar server tidak pernah mati) ---
+// --- PREVENT PROCESS CRASH ---
 process.on("uncaughtException", (err) => {
   console.error(chalk.red("[CRITICAL] Uncaught Exception:"), err);
 });
@@ -27,10 +25,9 @@ process.on("unhandledRejection", (reason, promise) => {
 });
 
 // --- 1. CONFIGURATION & SECURITY ---
-app.enable("trust proxy");
+app.set("trust proxy", 1);
 app.set("json spaces", 2);
 
-// Rate Limit: Mencegah spam
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 100,
@@ -39,7 +36,7 @@ const limiter = rateLimit({
   }
 });
 
-// --- 2. GLOBAL MIDDLEWARES ---
+// --- 2. GLOBAL MIDDLEWARES & POSTGRES SESSION ---
 app.use(
   cors({
     origin: true,
@@ -54,59 +51,17 @@ app.use(
     limits: { fileSize: 50 * 1024 * 1024 }
   })
 );
-
-// --- 2b. SESSION STORE (MySQL) ---
-const MySQLStore = MySQLStoreFactory(session);
-const sessionStore = new MySQLStore(
-  {
-    createDatabaseTable: true,
-    schema: {
-      tableName: "sessions",
-      columnNames: {
-        session_id: "session_id",
-        expires: "expires",
-        data: "data"
-      }
-    }
-  },
-  pool
-);
-
-sessionStore.onReady().then(() => {
-  console.log(chalk.green("[SESSION] MySQL session store siap digunakan."));
-}).catch((err) => {
-  console.error(chalk.red("[SESSION ERROR] Gagal menginisialisasi MySQL store:"), err);
-});
-
-const isHttpsRequest = process.env.SESSION_COOKIE_SECURE === "true";
-
-app.use(
-  session({
-    name: process.env.SESSIONS_COOKIENAME || "connect.sid",
-    secret: process.env.SESSION_SECRET || "ganti-dengan-secret-yang-sangat-aman",
-    store: sessionStore,
-    resave: false,
-    saveUninitialized: false,
-    cookie: {
-      httpOnly: true,
-      sameSite: "lax",
-      secure: isHttpsRequest,
-      maxAge: 1000 * 60 * 60 * 24 // 1 hari
-    }
-  })
-);
+app.use(sessionConfig);
 
 // --- 3. STATIC FILES ---
 app.use(express.static(path.join(__dirname, "public")));
 app.use("/src", express.static(path.join(__dirname, "src")));
-/*app.use("/uploads", express.static(path.join(process.cwd(), "uploads")));*/
 
-// --- 4. ASYNC BOOTSTRAPPER (Auto Load API & Web Routers Launch) ---
-async function main() {
+// --- 4. LOAD ROUTERS ---
+async function loadRouters() {
   let totalWebRoutes = 0;
-
-  // 2. AUTO LOAD FOLDER
   const routersFolder = path.join(__dirname, "routers");
+
   try {
     const subfolders = await fs.readdir(routersFolder);
     for (const subfolder of subfolders) {
@@ -120,7 +75,7 @@ async function main() {
           const filePath = path.join(subfolderPath, file);
 
           try {
-            const routeModule = await import(`file://${filePath}?update=${Date.now()}`);
+            const routeModule = await import(`file://${filePath}`);
             const router = express.Router();
 
             if (typeof routeModule.default === "function") {
@@ -144,42 +99,40 @@ async function main() {
   } catch (error) {
     console.error(chalk.red(`[WEB FATAL] Folder 'routers' tidak ditemukan:`), error.message);
   }
+}
 
-  app.get("/admin", (req, res) => {
-    res.sendFile(path.join(__dirname, "public", "music", "admin.html"));
-  });
+await loadRouters();
 
-  // HALAMAN AWAL WEBSITE
-  app.get("/", (req, res) => {
-    res.sendFile(path.join(__dirname, "public", "music", "users.html"));
-  });
+// --- 5. PAGE ROUTES ---
+app.get("/admin", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "music", "admin.html"));
+});
 
-  // GAMBAR WEBSITE ATAU LOGO WEB
-  app.get("/favicon.ico", (req, res) => {
-    res.sendFile(path.join(__dirname, "public", "favicon.ico"));
-  });
+app.get("/", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "music", "users.html"));
+});
 
-  // --- 6. ERROR HANDLING ---
-  app.use((req, res) => {
-    res.status(404).sendFile(path.join(__dirname, "public", "error", "404.html"));
-  });
+app.get("/favicon.ico", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "favicon.ico"));
+});
 
-  app.use((err, req, res, next) => {
-    console.error(chalk.red("Internal Server Error:"), err.stack);
-    res.status(500).sendFile(path.join(__dirname, "public", "error", "500.html"));
-  });
+// --- 6. ERROR HANDLING ---
+app.use((req, res) => {
+  res.status(404).sendFile(path.join(__dirname, "public", "error", "404.html"));
+});
 
-  // --- 7. LAUNCH SERVER ---
+app.use((err, req, res, next) => {
+  console.error(chalk.red("Internal Server Error:"), err.stack);
+  res.status(500).sendFile(path.join(__dirname, "public", "error", "500.html"));
+});
+
+// --- 7. LAUNCH SERVER (Lokal saja, bukan di Vercel) ---
+if (!process.env.VERCEL) {
   app.listen(PORT, () => {
     console.log(
       chalk.bgHex("#90EE90").hex("#333").bold(` SERVER RUNNING ON PORT ${PORT} `)
     );
   });
 }
-
-// Jalankan aplikasi
-main().catch((err) => {
-  console.error("Gagal menjalankan aplikasi:", err);
-});
 
 export default app;
