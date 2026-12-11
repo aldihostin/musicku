@@ -9,7 +9,7 @@ import path from "path";
 import fileUpload from "express-fileupload";
 import { fileURLToPath } from "url";
 import rateLimit from "express-rate-limit";
-import { pool } from "./src/database.js";
+import { pool } from "./src/db.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
