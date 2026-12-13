@@ -560,28 +560,17 @@ function buildErrorResponse(res, tag, err) {
 }
 
 // ============================================================
-// HELPER UNTUK API EKSTERNAL (Spotify / YT Music / Lyrics)
+// HELPER UNTUK API EKSTERNAL (Spotify / YT Music / LRCLIB)
 // ============================================================
 const RIN_API_BASE = "https://apiii-xrina.my.id";
+const LRCLIB_API_BASE = "https://lrclib.net/api";
 
-/*async function fetchJsonSafe(url, options = {}) {
-  const res = await fetch(url, {
-    method: "GET",
-    signal: AbortSignal.timeout(45000),
-    headers: { Accept: "application/json" },
-    ...options
-  });
-  if (!res.ok) {
-    throw new Error(`Request gagal: ${res.status} ${res.statusText}`);
-  }
-  return res.json();
-}*/
 async function fetchJsonSafe(url, options = {}) {
   const res = await fetch(url, {
     method: "GET",
     signal: AbortSignal.timeout(45000),
     headers: {
-      "Accept": "application/json, text/plain, */*",
+      Accept: "application/json, text/plain, */*",
       "User-Agent":
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
       ...(options.headers || {})
@@ -590,7 +579,9 @@ async function fetchJsonSafe(url, options = {}) {
   });
   if (!res.ok) {
     const bodyText = await res.text().catch(() => "");
-    throw new Error(`Request gagal: ${res.status} ${res.statusText} ${bodyText.slice(0, 150)}`);
+    throw new Error(
+      `Request gagal: ${res.status} ${res.statusText}${bodyText ? ` - ${bodyText.slice(0, 150)}` : ""}`
+    );
   }
   return res.json();
 }
@@ -678,22 +669,67 @@ function pickYtMp3DownloadUrl(dlData) {
 
 async function fetchLyrics(title, artist) {
   try {
-    const q = [title, artist].filter(Boolean).join(" ").trim();
+    const cleanTitle = typeof title === "string" ? title.trim() : "";
+    const cleanArtist = typeof artist === "string" ? artist.trim() : "";
+    const q = [cleanTitle, cleanArtist].filter(Boolean).join(" ").trim();
     if (!q) return null;
-    const json = await fetchJsonSafe(
-      `${RIN_API_BASE}/search/lyrics?q=${encodeURIComponent(q)}`
-    );
-    if (json?.status && json?.data?.lyrics) {
-      return {
-        lyrics: normalizeText(json.data.lyrics),
-        duration: Number(json.data.duration || 0),
-        album: normalizeText(json.data.album)
-      };
+
+    const params = new URLSearchParams({ q });
+    if (cleanTitle) params.set("track_name", cleanTitle);
+    if (cleanArtist) params.set("artist_name", cleanArtist);
+
+    const res = await fetch(`${LRCLIB_API_BASE}/search?${params.toString()}`, {
+      method: "GET",
+      signal: AbortSignal.timeout(20000),
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "MusicApp/1.0 (https://lrclib.net)"
+      }
+    });
+
+    if (!res.ok) {
+      throw new Error(`LRCLIB request gagal: ${res.status} ${res.statusText}`);
     }
+
+    const results = await res.json();
+    if (!Array.isArray(results) || results.length === 0) {
+      return null;
+    }
+
+    // Prioritaskan hasil yang punya syncedLyrics (lirik bait/baris bertimestamp)
+    const best =
+      results.find(
+        (item) =>
+          typeof item?.syncedLyrics === "string" && item.syncedLyrics.trim()
+      ) ||
+      results.find(
+        (item) =>
+          typeof item?.plainLyrics === "string" && item.plainLyrics.trim()
+      ) ||
+      results[0];
+
+    const rawLyric =
+      normalizeText(best?.syncedLyrics) ||
+      normalizeText(best?.plainLyrics) ||
+      null;
+
+    if (!rawLyric) return null;
+
+    return {
+      lyrics: rawLyric,
+      plain_lyrics: normalizeText(best?.plainLyrics) || null,
+      synced_lyrics: normalizeText(best?.syncedLyrics) || null,
+      duration: Number.isFinite(Number(best?.duration))
+        ? Math.max(0, Math.round(Number(best.duration)))
+        : 0,
+      album: normalizeText(best?.albumName) || null,
+      track_name: normalizeText(best?.trackName) || null,
+      artist_name: normalizeText(best?.artistName) || null
+    };
   } catch (err) {
     console.error("FETCH_LYRICS_ERROR:", err?.message || err);
+    return null;
   }
-  return null;
 }
 
 async function fetchAutoCover(title, artist) {
@@ -2918,12 +2954,14 @@ export default function (app) {
     handleImportYtMusic
   );
 
-  // 7. Ambil Lirik Saja
+  // 7. Ambil Lirik Saja (LRCLIB)
   app.get("/routers/music/lyrics", requireAdminAccess, async (req, res) => {
     try {
       await touchSessionAsync(req);
 
       const q = typeof req.query?.q === "string" ? req.query.q.trim() : "";
+      const artist =
+        typeof req.query?.artist === "string" ? req.query.artist.trim() : "";
       if (!q) {
         return res.status(400).json({
           status: false,
@@ -2931,24 +2969,26 @@ export default function (app) {
         });
       }
 
-      const json = await fetchJsonSafe(
-        `${RIN_API_BASE}/search/lyrics?q=${encodeURIComponent(q)}`
-      );
-
-      if (!json?.status || !json?.data) {
-        return res.status(502).json({
+      const lyricInfo = await fetchLyrics(q, artist);
+      if (!lyricInfo?.lyrics) {
+        return res.status(404).json({
           status: false,
-          message: json?.message || "Lirik tidak ditemukan."
+          message: "Lirik tidak ditemukan."
         });
       }
 
-      const rawLyrics = normalizeText(json.data.lyrics);
       return res.json({
         status: true,
         message: "Lirik berhasil diambil.",
         data: {
-          ...json.data,
-          lyrics_lines: parseLyricsLines(rawLyrics)
+          track_name: lyricInfo.track_name,
+          artist_name: lyricInfo.artist_name,
+          album: lyricInfo.album,
+          duration: lyricInfo.duration,
+          lyrics: lyricInfo.lyrics,
+          plain_lyrics: lyricInfo.plain_lyrics,
+          synced_lyrics: lyricInfo.synced_lyrics,
+          lyrics_lines: parseLyricsLines(lyricInfo.lyrics)
         }
       });
     } catch (err) {
@@ -2956,7 +2996,7 @@ export default function (app) {
     }
   });
 
-  // 8. Update Lirik Sebuah Track dari API
+  // 8. Update Lirik Sebuah Track dari API (LRCLIB)
   app.post(
     "/routers/music/tracks/:id/lyrics/fetch",
     requireAdminAccess,
@@ -3009,7 +3049,7 @@ export default function (app) {
 
         return res.json({
           status: true,
-          message: "Lirik track berhasil diperbarui dari API.",
+          message: "Lirik track berhasil diperbarui dari LRCLIB.",
           data: formatTrack(updated[0])
         });
       } catch (err) {
