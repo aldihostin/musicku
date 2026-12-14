@@ -2,6 +2,17 @@ import crypto from "node:crypto";
 import "dotenv/config";
 import { dbQuery } from "../../src/db.js";
 
+const MAX_AUDIO_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024;  // 5 MB
+const MAX_PLAYLIST_IMPORT_TRACKS = 15;
+const ALLOWED_AUDIO_EXTS = ["mp3", "wav", "ogg", "m4a", "webm"];
+const ALLOWED_IMAGE_EXTS = ["png", "jpg", "gif"];
+
+const NEXADEV_SPOTIFY_PL_URL = "https://api.nexadev.my.id/api/spotifypl";
+const NEXADEV_SPOTIFY_TRACK_URL = "https://api.nexadev.my.id/api/spotify";
+const LRCLIB_API_BASE = "https://lrclib.net/api";
+const LUNARA_UPLOAD_URL = "https://lunara.softbotz.my.id/upload";
+
 function parsePositiveInt(val, fallback = null) {
   if (val === undefined || val === null) return fallback;
   const str = String(val).trim();
@@ -16,6 +27,23 @@ function normalizeText(val) {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function parseDurationToSec(val) {
+  if (val === undefined || val === null) return 0;
+  if (typeof val === "number") {
+    return Number.isFinite(val) && val > 0 ? Math.floor(val) : 0;
+  }
+  const str = String(val).trim();
+  if (!str || str === "-") return 0;
+  if (/^\d+(:\d+)+$/.test(str)) {
+    return str
+      .split(":")
+      .map((n) => Number.parseInt(n, 10) || 0)
+      .reduce((acc, n) => acc * 60 + n, 0);
+  }
+  const n = Number.parseInt(str, 10);
+  return Number.isInteger(n) && n > 0 ? n : 0;
+}
+
 function formatDuration(sec) {
   const total = Math.max(0, Number.parseInt(sec, 10) || 0);
   const mins = Math.floor(total / 60);
@@ -24,7 +52,135 @@ function formatDuration(sec) {
 }
 
 function detectFileType(buffer) {
-  return { ext: "jpg", mime: "image/jpeg" };
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    return { ext: "bin", mime: "application/octet-stream" };
+  }
+  const header = buffer.subarray(0, 12);
+
+  if (
+    header[0] === 0x89 &&
+    header[1] === 0x50 &&
+    header[2] === 0x4e &&
+    header[3] === 0x47
+  ) {
+    return { ext: "png", mime: "image/png" };
+  }
+  if (header[0] === 0xff && header[1] === 0xd8) {
+    return { ext: "jpg", mime: "image/jpeg" };
+  }
+  if (header[0] === 0x47 && header[1] === 0x49 && header[2] === 0x46) {
+    return { ext: "gif", mime: "image/gif" };
+  }
+  if (header[0] === 0xff && (header[1] === 0xf1 || header[1] === 0xf9)) {
+    return { ext: "m4a", mime: "audio/mp4" };
+  }
+  if (
+    (header[0] === 0x49 && header[1] === 0x44 && header[2] === 0x33) ||
+    (header[0] === 0xff && (header[1] & 0xe0) === 0xe0)
+  ) {
+    return { ext: "mp3", mime: "audio/mpeg" };
+  }
+  if (
+    header[0] === 0x52 &&
+    header[1] === 0x49 &&
+    header[2] === 0x46 &&
+    header[3] === 0x46 &&
+    header[8] === 0x57 &&
+    header[9] === 0x41 &&
+    header[10] === 0x56 &&
+    header[11] === 0x45
+  ) {
+    return { ext: "wav", mime: "audio/wav" };
+  }
+  if (
+    header[0] === 0x4f &&
+    header[1] === 0x67 &&
+    header[2] === 0x67 &&
+    header[3] === 0x53
+  ) {
+    return { ext: "ogg", mime: "audio/ogg" };
+  }
+  if (
+    header[0] === 0x1a &&
+    header[1] === 0x45 &&
+    header[2] === 0xdf &&
+    header[3] === 0xa3
+  ) {
+    return { ext: "webm", mime: "audio/webm" };
+  }
+  if (
+    header[4] === 0x66 &&
+    header[5] === 0x74 &&
+    header[6] === 0x79 &&
+    header[7] === 0x70
+  ) {
+    const brand = buffer.subarray(8, 12).toString("ascii").trim();
+    if (["M4A", "M4B", "mp42", "isom"].includes(brand)) {
+      return { ext: "m4a", mime: "audio/mp4" };
+    }
+  }
+
+  return { ext: "bin", mime: "application/octet-stream" };
+}
+
+function resolveAudioMeta(buffer, upstreamContentType, url, defaultExt = "mp3") {
+  const detected = detectFileType(buffer);
+  if (ALLOWED_AUDIO_EXTS.includes(detected.ext)) {
+    return { ext: detected.ext, mime: detected.mime };
+  }
+
+  const ct = String(upstreamContentType || "").toLowerCase();
+  if (ct.includes("mpeg") || ct.includes("mp3")) {
+    return { ext: "mp3", mime: "audio/mpeg" };
+  }
+  if (ct.includes("mp4") || ct.includes("m4a") || ct.includes("aac")) {
+    return { ext: "m4a", mime: "audio/mp4" };
+  }
+  if (ct.includes("ogg")) {
+    return { ext: "ogg", mime: "audio/ogg" };
+  }
+  if (ct.includes("wav")) {
+    return { ext: "wav", mime: "audio/wav" };
+  }
+  if (ct.includes("webm")) {
+    return { ext: "webm", mime: "audio/webm" };
+  }
+
+  const urlLower = String(url || "").toLowerCase();
+  if (/\.mp3(\?|$)/i.test(urlLower) || ct.includes("audio/")) {
+    return { ext: defaultExt, mime: "audio/mpeg" };
+  }
+  if (/\.m4a(\?|$)/i.test(urlLower)) {
+    return { ext: "m4a", mime: "audio/mp4" };
+  }
+  if (/\.ogg(\?|$)/i.test(urlLower)) {
+    return { ext: "ogg", mime: "audio/ogg" };
+  }
+  if (/\.webm(\?|$)/i.test(urlLower)) {
+    return { ext: "webm", mime: "audio/webm" };
+  }
+
+  return { ext: "bin", mime: "application/octet-stream" };
+}
+
+function safeFilename(name, fallbackExt = "mp3") {
+  const base = String(name || "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\\/:*?"<>|]+/g, " ")
+    .trim();
+  if (!base) return `${Date.now()}.${fallbackExt}`;
+  return /\.[a-z0-9]+$/i.test(base) ? base : `${base}.${fallbackExt}`;
+}
+
+function cleanSongTitle(rawTitle, artistName) {
+  let title = normalizeText(rawTitle) || "Untitled Track";
+  const artist = normalizeText(artistName);
+  if (artist) {
+    const escapedArtist = artist.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const prefixRegex = new RegExp(`^${escapedArtist}\\s*[-–—|:]\\s*`, "i");
+    title = title.replace(prefixRegex, "").trim() || title;
+  }
+  return title;
 }
 
 function formatTrack(row) {
@@ -101,13 +257,75 @@ function buildErrorResponse(res, tag, err) {
   });
 }
 
-const LUNARA_UPLOAD_URL = "https://lunara.softbotz.my.id/upload";
+async function fetchJsonWithHeaders(url, timeoutMs = 45000) {
+  const res = await fetch(url, {
+    method: "GET",
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: {
+      Accept: "application/json, text/plain, */*",
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+  });
+  if (!res.ok) {
+    throw new Error(`Request gagal (${res.status} ${res.statusText})`);
+  }
+  return res.json();
+}
 
-async function uploadToCloud(buffer, originalName = null) {
-  const f = detectFileType(buffer);
-  const hasCustomName = typeof originalName === "string" && originalName.trim().length > 0;
+async function downloadBufferFromUrl(url, maxBytes = MAX_AUDIO_SIZE_BYTES, timeoutMs = 60000) {
+  if (!url || typeof url !== "string") {
+    throw new Error("URL media tidak valid.");
+  }
+
+  const res = await fetch(url, {
+    method: "GET",
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: {
+      Accept: "*/*",
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    },
+    redirect: "follow"
+  });
+
+  if (!res.ok) {
+    throw new Error(`Gagal mengunduh media (${res.status} ${res.statusText})`);
+  }
+
+  const contentLengthHeader = res.headers.get("content-length");
+  if (contentLengthHeader) {
+    const cl = Number(contentLengthHeader);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      throw new Error(`Ukuran file melebihi batas (${cl} > ${maxBytes} bytes).`);
+    }
+  }
+
+  const arrayBuf = await res.arrayBuffer();
+  const buffer = Buffer.from(arrayBuf);
+
+  if (buffer.length === 0) {
+    throw new Error("File media kosong.");
+  }
+  if (buffer.length > maxBytes) {
+    throw new Error(`Ukuran file melebihi batas (${buffer.length} > ${maxBytes} bytes).`);
+  }
+
+  return {
+    buffer,
+    upstreamContentType: res.headers.get("content-type") || null
+  };
+}
+
+async function uploadToCloud(buffer, originalName = null, forcedMeta = null) {
+  const f =
+    forcedMeta?.ext && forcedMeta?.mime ? forcedMeta : detectFileType(buffer);
+  const hasCustomName =
+    typeof originalName === "string" && originalName.trim().length > 0;
   const baseName = hasCustomName ? originalName.trim() : String(Date.now());
-  const filename = /\.[a-z0-9]+$/i.test(baseName) ? baseName : `${baseName}.${f.ext}`;
+  const filename = /\.[a-z0-9]+$/i.test(baseName)
+    ? baseName
+    : `${baseName}.${f.ext}`;
   const customFieldName = baseName.replace(/\.[a-z0-9]+$/i, "");
 
   const form = new FormData();
@@ -120,7 +338,7 @@ async function uploadToCloud(buffer, originalName = null) {
   const res = await fetch(LUNARA_UPLOAD_URL, {
     method: "POST",
     body: form,
-    signal: AbortSignal.timeout(45000)
+    signal: AbortSignal.timeout(60000)
   });
 
   if (!res.ok) {
@@ -140,6 +358,273 @@ async function uploadToCloud(buffer, originalName = null) {
     mime: json.mimetype || f.mime,
     size: Number(json.size || buffer.length)
   };
+}
+
+async function persistCoverToCloud(coverUrl, nameHint = "cover") {
+  const cleanUrl = normalizeText(coverUrl);
+  if (!cleanUrl) return null;
+
+  try {
+    const { buffer, upstreamContentType } = await downloadBufferFromUrl(
+      cleanUrl,
+      MAX_IMAGE_SIZE_BYTES,
+      25000
+    );
+    const detected = detectFileType(buffer);
+    const meta = ALLOWED_IMAGE_EXTS.includes(detected.ext)
+      ? detected
+      : String(upstreamContentType || "").includes("png")
+      ? { ext: "png", mime: "image/png" }
+      : { ext: "jpg", mime: "image/jpeg" };
+
+    const uploaded = await uploadToCloud(
+      buffer,
+      safeFilename(`${nameHint} cover`, meta.ext),
+      meta
+    );
+    return uploaded.downloadUrl;
+  } catch (err) {
+    console.error("PERSIST_COVER_ERROR:", err?.message || err);
+    return cleanUrl;
+  }
+}
+
+async function fetchLyricsFromLrclib(title, artist) {
+  try {
+    const cleanTitle = typeof title === "string" ? title.trim() : "";
+    const cleanArtist = typeof artist === "string" ? artist.trim() : "";
+    const q = [cleanTitle, cleanArtist].filter(Boolean).join(" ").trim();
+    if (!q) return null;
+
+    const params = new URLSearchParams({ q });
+    if (cleanTitle) params.set("track_name", cleanTitle);
+    if (cleanArtist) params.set("artist_name", cleanArtist);
+
+    const res = await fetch(`${LRCLIB_API_BASE}/search?${params.toString()}`, {
+      method: "GET",
+      signal: AbortSignal.timeout(20000),
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "MusicApp/1.0 (https://lrclib.net)"
+      }
+    });
+
+    if (!res.ok) return null;
+    const results = await res.json();
+    if (!Array.isArray(results) || results.length === 0) return null;
+
+    const best =
+      results.find(
+        (item) => typeof item?.syncedLyrics === "string" && item.syncedLyrics.trim()
+      ) ||
+      results.find(
+        (item) => typeof item?.plainLyrics === "string" && item.plainLyrics.trim()
+      ) ||
+      results[0];
+
+    const lyrics =
+      normalizeText(best?.syncedLyrics) || normalizeText(best?.plainLyrics) || null;
+    if (!lyrics) return null;
+
+    return {
+      lyrics,
+      duration: Number.isFinite(Number(best?.duration))
+        ? Math.max(0, Math.round(Number(best.duration)))
+        : 0,
+      album: normalizeText(best?.albumName) || null
+    };
+  } catch (err) {
+    console.error("FETCH_LRCLIB_LYRICS_ERROR:", err?.message || err);
+    return null;
+  }
+}
+
+async function ensureArtist(name, avatarUrl = null) {
+  const cleanName = String(name || "").trim() || "Unknown Artist";
+  const { rows } = await dbQuery(
+    "SELECT id, avatar_url FROM music_artists WHERE LOWER(TRIM(name)) = LOWER($1) LIMIT 1",
+    [cleanName]
+  );
+  if (rows.length > 0) {
+    if (!rows[0].avatar_url && avatarUrl) {
+      await dbQuery("UPDATE music_artists SET avatar_url = $1 WHERE id = $2", [
+        avatarUrl,
+        rows[0].id
+      ]);
+    }
+    return rows[0].id;
+  }
+
+  const { rows: insRows } = await dbQuery(
+    "INSERT INTO music_artists (name, avatar_url) VALUES ($1, $2) RETURNING id",
+    [cleanName, avatarUrl]
+  );
+  return insRows[0]?.id;
+}
+
+async function ensureAlbum({ title, artistId, artistName, coverUrl = null }) {
+  const cleanTitle = normalizeText(title);
+  if (!cleanTitle) return null;
+
+  const { rows } = await dbQuery(
+    `SELECT id, cover_url FROM music_albums
+     WHERE LOWER(TRIM(title)) = LOWER($1)
+       AND LOWER(TRIM(artist_name)) = LOWER($2)
+     LIMIT 1`,
+    [cleanTitle, artistName]
+  );
+
+  if (rows.length > 0) {
+    if (!rows[0].cover_url && coverUrl) {
+      await dbQuery("UPDATE music_albums SET cover_url = $1 WHERE id = $2", [
+        coverUrl,
+        rows[0].id
+      ]);
+    }
+    return rows[0].id;
+  }
+
+  const { rows: insRows } = await dbQuery(
+    `INSERT INTO music_albums (title, artist_id, artist_name, cover_url, release_year, genre)
+     VALUES ($1, $2, $3, $4, NULL, NULL)
+     RETURNING id`,
+    [cleanTitle, artistId, artistName, coverUrl]
+  );
+  return insRows[0]?.id || null;
+}
+
+async function importSingleSpotifyTrack(item, defaultCoverUrl = null) {
+  const spotifyTrackUrl = normalizeText(item?.url);
+  let detailData = null;
+
+  if (spotifyTrackUrl) {
+    const detailJson = await fetchJsonWithHeaders(
+      `${NEXADEV_SPOTIFY_TRACK_URL}?url=${encodeURIComponent(spotifyTrackUrl)}`,
+      45000
+    );
+    if (detailJson?.status && detailJson?.data) {
+      detailData = detailJson.data;
+    }
+  }
+
+  const artistName =
+    normalizeText(detailData?.artist) ||
+    normalizeText(item?.artists) ||
+    "Unknown Artist";
+
+  const title =
+    normalizeText(detailData?.title) ||
+    cleanSongTitle(item?.title, artistName);
+
+  const albumName = normalizeText(item?.album) || null;
+
+  const rawCoverUrl =
+    normalizeText(detailData?.thumbnail) ||
+    normalizeText(item?.cover) ||
+    normalizeText(defaultCoverUrl);
+
+  const audioSourceUrl =
+    normalizeText(detailData?.url) || normalizeText(detailData?.preview);
+
+  if (!audioSourceUrl) {
+    throw new Error("URL audio / preview tidak ditemukan pada respons Spotify.");
+  }
+
+  const { buffer, upstreamContentType } = await downloadBufferFromUrl(
+    audioSourceUrl,
+    MAX_AUDIO_SIZE_BYTES,
+    90000
+  );
+
+  const meta = resolveAudioMeta(
+    buffer,
+    upstreamContentType,
+    audioSourceUrl,
+    "mp3"
+  );
+  if (!ALLOWED_AUDIO_EXTS.includes(meta.ext)) {
+    throw new Error(`Format audio tidak didukung (${meta.ext}).`);
+  }
+
+  const uploadedAudio = await uploadToCloud(
+    buffer,
+    safeFilename(`${title} - ${artistName}`, meta.ext),
+    meta
+  );
+
+  const coverUrl = await persistCoverToCloud(
+    rawCoverUrl,
+    `${title} - ${artistName}`
+  );
+
+  const lyricInfo = await fetchLyricsFromLrclib(title, artistName);
+  const lyrics = lyricInfo?.lyrics || null;
+
+  let durationSec =
+    parseDurationToSec(detailData?.duration) ||
+    parseDurationToSec(item?.duration) ||
+    0;
+  if (!durationSec && lyricInfo?.duration) {
+    durationSec = lyricInfo.duration;
+  }
+
+  const artistId = await ensureArtist(artistName, coverUrl);
+  const albumId = await ensureAlbum({
+    title: albumName || lyricInfo?.album,
+    artistId,
+    artistName,
+    coverUrl
+  });
+
+  const { rows: existingTracks } = await dbQuery(
+    `SELECT * FROM music_tracks
+     WHERE LOWER(TRIM(title)) = LOWER($1)
+       AND LOWER(TRIM(artist_name)) = LOWER($2)
+     LIMIT 1`,
+    [title, artistName]
+  );
+
+  if (existingTracks.length > 0) {
+    const existing = existingTracks[0];
+    if (lyrics && !existing.lyrics) {
+      const { rows: updated } = await dbQuery(
+        "UPDATE music_tracks SET lyrics = $1 WHERE id = $2 RETURNING *",
+        [lyrics, existing.id]
+      );
+      return updated[0] || existing;
+    }
+    return existing;
+  }
+
+  const { rows: inserted } = await dbQuery(
+    `INSERT INTO music_tracks (
+      user_id, title, artist_id, artist_name, album_id, album_name,
+      genre, duration_sec, audio_url, cover_url, lyrics,
+      file_ext, mime_type, file_size, is_explicit, source
+    ) VALUES (NULL, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 0, 'spotify')
+    RETURNING *`,
+    [
+      title,
+      artistId,
+      artistName,
+      albumId,
+      albumName || lyricInfo?.album || null,
+      "Pop",
+      durationSec,
+      uploadedAudio.downloadUrl,
+      coverUrl,
+      lyrics,
+      uploadedAudio.ext || meta.ext,
+      uploadedAudio.mime || meta.mime,
+      buffer.length
+    ]
+  );
+
+  if (!inserted.length) {
+    throw new Error("Gagal menyimpan track ke database.");
+  }
+
+  return inserted[0];
 }
 
 export default function (app) {
@@ -717,6 +1202,123 @@ export default function (app) {
       });
     } catch (err) {
       return buildErrorResponse(res, "MUSIC_PUBLIC_CREATE_PLAYLIST_ERROR", err);
+    }
+  });
+
+  // 11b. Import Playlist Spotify oleh Global User
+  app.post("/routers/music/public/playlists/import/spotify", async (req, res) => {
+    try {
+      const rawUrl =
+        typeof req.body?.url === "string"
+          ? req.body.url.trim()
+          : typeof req.query?.url === "string"
+          ? req.query.url.trim()
+          : "";
+
+      if (!rawUrl) {
+        return res.status(400).json({
+          status: false,
+          message: "Field 'url' playlist Spotify wajib diisi."
+        });
+      }
+
+      const plJson = await fetchJsonWithHeaders(
+        `${NEXADEV_SPOTIFY_PL_URL}?url=${encodeURIComponent(rawUrl)}`,
+        45000
+      );
+
+      if (!plJson?.status || !Array.isArray(plJson?.tracks)) {
+        return res.status(502).json({
+          status: false,
+          message: plJson?.message || "Gagal mengambil data playlist Spotify."
+        });
+      }
+
+      const requestedLimit = parsePositiveInt(
+        req.body?.limit ?? req.body?.max_tracks,
+        MAX_PLAYLIST_IMPORT_TRACKS
+      );
+      const maxTracks = Math.min(requestedLimit, MAX_PLAYLIST_IMPORT_TRACKS);
+      const sourceTracks = plJson.tracks.slice(0, maxTracks);
+
+      const playlistName =
+        normalizeText(req.body?.name) ||
+        normalizeText(plJson?.data?.title) ||
+        "Imported Spotify Playlist";
+      const description =
+        normalizeText(req.body?.description) ||
+        `Diimpor dari Spotify: ${rawUrl}`;
+      const isPublic =
+        req.body?.is_public === false || String(req.body?.is_public) === "0"
+          ? 0
+          : 1;
+
+      const userKey = getReaderKey(req);
+      const coverUrl = await persistCoverToCloud(
+        normalizeText(req.body?.cover_url) || normalizeText(plJson?.data?.cover),
+        playlistName
+      );
+
+      const { rows: createdPlaylists } = await dbQuery(
+        `INSERT INTO music_playlists (user_id, user_key, name, description, cover_url, is_public)
+         VALUES (NULL, $1, $2, $3, $4, $5)
+         RETURNING *`,
+        [userKey, playlistName, description, coverUrl, isPublic]
+      );
+
+      const playlist = createdPlaylists[0];
+      const importedTracks = [];
+      const failedTracks = [];
+      let position = 1;
+
+      for (const item of sourceTracks) {
+        try {
+          const savedTrack = await importSingleSpotifyTrack(
+            item,
+            plJson?.data?.cover
+          );
+
+          await dbQuery(
+            `INSERT INTO music_playlist_tracks (playlist_id, track_id, position)
+             VALUES ($1, $2, $3)
+             ON CONFLICT DO NOTHING`,
+            [playlist.id, savedTrack.id, position++]
+          );
+
+          importedTracks.push(formatTrack(savedTrack));
+        } catch (trackErr) {
+          console.error("SPOTIFY_PL_TRACK_IMPORT_ERROR:", trackErr?.message || trackErr);
+          failedTracks.push({
+            title: item?.title || "Unknown Track",
+            artists: item?.artists || "Unknown Artist",
+            url: item?.url || null,
+            error: trackErr?.message || "Gagal memproses track."
+          });
+        }
+      }
+
+      return res.status(201).json({
+        status: true,
+        message: `Playlist "${playlistName}" berhasil diimpor (${importedTracks.length}/${sourceTracks.length} track tersimpan).`,
+        data: {
+          playlist,
+          tracks: importedTracks,
+          failed_tracks: failedTracks,
+          summary: {
+            total_found_in_spotify: plJson.tracks.length,
+            attempted: sourceTracks.length,
+            imported: importedTracks.length,
+            failed: failedTracks.length,
+            max_tracks_per_request: MAX_PLAYLIST_IMPORT_TRACKS
+          }
+        }
+      });
+    } catch (err) {
+      return buildErrorResponse(
+        res,
+        "MUSIC_PUBLIC_IMPORT_SPOTIFY_PLAYLIST_ERROR",
+        err
+      );
     }
   });
 
