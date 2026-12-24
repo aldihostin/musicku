@@ -666,15 +666,25 @@ function limited(req) {
   return list.length > 20;
 }
 
-async function runImport(jobId, url) {
+async function fetchPlaylist(url) {
+  const r = await fetch(`${PL_API}?url=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(45000) });
+  const json = await r.json();
+  if (!json.status || !Array.isArray(json.tracks)) throw new Error("Playlist tidak bisa dibaca.");
+  return { title: json.data?.title || "Playlist", tracks: json.tracks.map((t) => ({
+    title: t.title, artists: t.artists, album: t.album, duration: t.duration, cover: t.cover, url: t.url })) };
+}
+const isPlaylist = (url) => /^https:\/\/open\.spotify\.com\/playlist\/[A-Za-z0-9]+(\?.*)?$/.test(url);
+
+async function runImport(jobId, url, picked) {
   try {
-    const r = await fetch(`${PL_API}?url=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(45000) });
-    const json = await r.json();
-    if (!json.status || !Array.isArray(json.tracks)) throw new Error("Playlist tidak bisa dibaca.");
-    const tracks = json.tracks.slice(0, 100).map((t) => ({
-      title: t.title, artists: t.artists, album: t.album, duration: t.duration, cover: t.cover, url: t.url }));
-    await dbQuery("UPDATE music_import_jobs SET status='done', title=$2, tracks=$3 WHERE id=$1",
-      [jobId, json.data?.title || "Playlist", JSON.stringify(tracks)]);
+    const pl = await fetchPlaylist(url);
+    const chosen = pl.tracks.filter((t) => picked.has(t.url));
+    if (!chosen.length) throw new Error("Lagu pilihan tidak ditemukan.");
+    await dbQuery("UPDATE music_import_jobs SET title=$2 WHERE id=$1", [jobId, pl.title]);
+    for (const t of chosen) {
+      await dbQuery("UPDATE music_import_jobs SET tracks = tracks || $2::jsonb WHERE id=$1", [jobId, JSON.stringify([t])]);
+    }
+    await dbQuery("UPDATE music_import_jobs SET status='done' WHERE id=$1", [jobId]);
   } catch (e) {
     await dbQuery("UPDATE music_import_jobs SET status='failed', error=$2 WHERE id=$1",
       [jobId, String(e.message).slice(0, 200)]).catch(console.error);
@@ -1680,15 +1690,22 @@ export default function (app) {
     res.json({ status: true });
   }));
 
+  app.post(`${BASE}/preview`, auth(async (req, res) => {
+    const url = clean(req.body?.url, 300);
+    if (!isPlaylist(url)) return fail(res, 400, "Masukkan link playlist Spotify.");
+    res.json({ status: true, data: await fetchPlaylist(url) });
+  }));
+
   app.post(`${BASE}/imports`, auth(async (req, res, owner) => {
     const url = clean(req.body?.url, 300);
-    if (!/^https:\/\/open\.spotify\.com\/playlist\/[A-Za-z0-9]+(\?.*)?$/.test(url))
-      return fail(res, 400, "Masukkan link playlist Spotify.");
+    if (!isPlaylist(url)) return fail(res, 400, "Masukkan link playlist Spotify.");
+    const list = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
+    if (!list.length || list.length > 500) return fail(res, 400, "Pilih 1 sampai 500 lagu.");
     const busy = await dbQuery(
       "SELECT 1 FROM music_import_jobs WHERE owner=$1 AND status='running' AND created_at > NOW() - INTERVAL '2 minutes'", [owner]);
     if (busy.rows.length >= 3) return fail(res, 429, "Maksimal 3 impor berjalan.");
     const { rows } = await dbQuery("INSERT INTO music_import_jobs (owner,url) VALUES ($1,$2) RETURNING id", [owner, url]);
-    runImport(rows[0].id, url);
+    runImport(rows[0].id, url, new Set(list));
     res.status(202).json({ status: true, id: rows[0].id });
   }));
 
