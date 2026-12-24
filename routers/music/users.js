@@ -666,6 +666,15 @@ function limited(req) {
   return list.length > 20;
 }
 
+// tracks bisa datang sebagai array atau teks JSON, tergantung driver/tipe kolom
+function toList(v) {
+  try {
+    while (typeof v === "string") v = JSON.parse(v);
+  } catch { return []; }
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((t) => (typeof t === "string" || Array.isArray(t) ? toList(t) : t ? [t] : []));
+}
+
 async function fetchPlaylist(url) {
   const r = await fetch(`${PL_API}?url=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(45000) });
   const json = await r.json();
@@ -681,8 +690,9 @@ async function runImport(jobId, url, picked) {
     const chosen = pl.tracks.filter((t) => picked.has(t.url));
     if (!chosen.length) throw new Error("Lagu pilihan tidak ditemukan.");
     await dbQuery("UPDATE music_import_jobs SET title=$2 WHERE id=$1", [jobId, pl.title]);
-    for (const t of chosen) {
-      await dbQuery("UPDATE music_import_jobs SET tracks = tracks || $2::jsonb WHERE id=$1", [jobId, JSON.stringify([t])]);
+    // simpan bertahap agar progres terlihat
+    for (let n = 25; n < chosen.length + 25; n += 25) {
+      await dbQuery("UPDATE music_import_jobs SET tracks=$2 WHERE id=$1", [jobId, JSON.stringify(chosen.slice(0, n))]);
     }
     await dbQuery("UPDATE music_import_jobs SET status='done' WHERE id=$1", [jobId]);
   } catch (e) {
@@ -1713,6 +1723,6 @@ export default function (app) {
     await dbQuery("UPDATE music_import_jobs SET status='failed', error='Waktu habis' WHERE status='running' AND created_at < NOW() - INTERVAL '2 minutes'");
     const { rows } = await dbQuery(
       "SELECT id,url,title,status,error,tracks FROM music_import_jobs WHERE owner=$1 ORDER BY id DESC LIMIT 20", [owner]);
-    res.json({ status: true, data: rows });
+    res.json({ status: true, data: rows.map((r) => ({ ...r, tracks: toList(r.tracks) })) });
   }));
 }
